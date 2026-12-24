@@ -177,6 +177,8 @@ class Config:
     max_steps: int = 200
     lr: float = 3e-4
     weight_decay: float = 0.0
+    warmup_steps: int = 0  # linear warmup before cosine decay (the collapse fix); 0 = off
+    precision: str = "bf16"  # fp32 | fp16 | bf16 (bf16: no GradScaler, no underflow; default on Ada/Hopper)
     eval_interval: int = 50
     eval_batches: int = 10
     train_split: float = 0.95
@@ -1341,16 +1343,32 @@ class SubtitleTrainer:
         self.model_summary = summarise_model(self.model)
         self.criterion = nn.CrossEntropyLoss()
         self.optimizer = torch.optim.AdamW(
-            self.model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay
+            self.model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay, betas=(0.9, 0.95)
         )
-        self.scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-            self.optimizer,
-            T_max=cfg.max_steps,
-            eta_min=cfg.lr * 0.1
-        )
-        self.use_amp: bool = (self.device.type == "cuda") and bool(self.cfg.use_amp)
-        # Utiliser torch.cuda.amp pour une meilleure compatibilité avec les outils d’analyse
-        self.scaler = torch.cuda.amp.GradScaler(enabled=self.use_amp)
+        # THE FIX: linear warmup + cosine-decay LR. A bare CosineAnnealingLR that
+        # starts at peak LR with no warmup lets a from-scratch model lock onto a
+        # high-frequency token (often the newline) in the first few hundred steps and,
+        # with the low late-training LR, never escape that basin -> the \n-collapse.
+        warmup = max(0, int(cfg.warmup_steps))
+        total = max(1, int(cfg.max_steps))
+        def _lr_lambda(step: int) -> float:
+            if warmup > 0 and step < warmup:
+                return (step + 1) / warmup
+            decay_steps = max(1, total - warmup)
+            progress = min(1.0, (step - warmup) / decay_steps)
+            return 0.5 * (1.0 + math.cos(math.pi * progress))
+        self.scheduler = torch.optim.lr_scheduler.LambdaLR(self.optimizer, lr_lambda=_lr_lambda)
+        # Precision: bf16 is the safe default on Ada/Hopper (no GradScaler, no
+        # underflow/nan); fp16 keeps the scaler; fp32 is the reference.
+        prec = str(getattr(cfg, "precision", "bf16")).lower()
+        self.precision = prec
+        self.use_amp: bool = (self.device.type == "cuda") and prec in ("fp16", "bf16")
+        self.amp_dtype = torch.bfloat16 if prec == "bf16" else torch.float16
+        scaler_enabled = self.use_amp and prec == "fp16"
+        try:
+            self.scaler = torch.amp.GradScaler("cuda", enabled=scaler_enabled)
+        except (TypeError, AttributeError):
+            self.scaler = torch.cuda.amp.GradScaler(enabled=scaler_enabled)
 
         self.start_step = 0
         if checkpoint is not None:
@@ -1376,6 +1394,15 @@ class SubtitleTrainer:
             except Exception:
                 self.start_step = 0
             print(f"[resume] Reprise à partir de l'étape {self.start_step}")
+            # Resume fix: reposition the LR scheduler at the resumed step so the
+            # LR does NOT restart at a warmup value. Without this, a resume restarts
+            # the LR near zero and trains at the wrong LR for the rest of the run.
+            if self.start_step > 0:
+                self.scheduler = torch.optim.lr_scheduler.LambdaLR(
+                    self.optimizer,
+                    lr_lambda=_lr_lambda,
+                    last_epoch=self.start_step - 1,
+                )
 
         self.metadata: dict[str, object] = {}
         self.metadata_path: Optional[Path] = None
@@ -1508,7 +1535,7 @@ class SubtitleTrainer:
                 src = src.to(self.device)
                 tgt = tgt.to(self.device)
                 padding_mask = padding_mask.to(self.device)
-                with torch.amp.autocast("cuda", enabled=self.use_amp):
+                with torch.amp.autocast("cuda", dtype=self.amp_dtype, enabled=self.use_amp):
                     logits = self.model(src, padding_mask=padding_mask)
                     loss = self.criterion(logits.view(-1, logits.size(-1)), tgt.view(-1))
                 total_loss += loss.item()
@@ -1674,7 +1701,7 @@ class SubtitleTrainer:
                 padding_mask = padding_mask.to(self.device)
 
                 # Forward pass with mixed precision
-                with torch.amp.autocast("cuda", enabled=self.use_amp):
+                with torch.amp.autocast("cuda", dtype=self.amp_dtype, enabled=self.use_amp):
                     logits = self.model(src, padding_mask=padding_mask)
                     loss = self.criterion(logits.view(-1, logits.size(-1)), tgt.view(-1))
                     # Scale loss by accumulation steps
@@ -1949,6 +1976,19 @@ def parse_args() -> Config:
         help="Batchs utilisés pour l'éval (défaut: 10)",
     )
     parser.add_argument(
+        "--warmup-steps",
+        type=int,
+        default=0,
+        help="Linear LR warmup steps before cosine decay (the \n-collapse fix). 0 = no warmup.",
+    )
+    parser.add_argument(
+        "--precision",
+        type=str,
+        default="bf16",
+        choices=["fp32", "fp16", "bf16"],
+        help="Training precision on GPU (default bf16; fp16 uses GradScaler, fp32 = reference).",
+    )
+    parser.add_argument(
         "--train-split",
         type=float,
         default=None,
@@ -2157,6 +2197,10 @@ def parse_args() -> Config:
         cfg.lr = args.lr
     if args.weight_decay is not None:
         cfg.weight_decay = args.weight_decay
+    if args.warmup_steps is not None:
+        cfg.warmup_steps = args.warmup_steps
+    if args.precision is not None:
+        cfg.precision = args.precision
     if args.eval_interval is not None:
         cfg.eval_interval = args.eval_interval
     if args.eval_batches is not None:
@@ -2204,6 +2248,8 @@ def parse_args() -> Config:
         cfg.persistent_workers = False
     if args.no_auto_ram_tune:
         cfg.auto_ram_tune = False
+    if hasattr(args, "auto_resource_adapt"):
+        cfg.auto_resource_adapt = bool(args.auto_resource_adapt)
     return cfg
 
 
