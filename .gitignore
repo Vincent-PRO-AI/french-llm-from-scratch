@@ -45,3 +45,4 @@ POST_LINKEDIN*.txt
 !CMakeLists.txt
 !LICENSE
 *.pid
+smoke/

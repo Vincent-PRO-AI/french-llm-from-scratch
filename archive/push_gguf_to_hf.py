@@ -32,7 +32,7 @@ def main():
     
     print(f"✅ GGUF directory: {LOCAL_GGUF_DIR}")
     print(f"✅ Repo ID: {REPO_ID}")
-    print(f"✅ HF Token: ***{HF_TOKEN[-6:]}")
+    print("✅ HF Token: set and valid")
     
     # List files
     files = list(LOCAL_GGUF_DIR.glob("*"))
